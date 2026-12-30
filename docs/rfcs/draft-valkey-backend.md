@@ -26,6 +26,10 @@ The RFC also specifies how to benchmark the backend against the PostgreSQL, SQLi
 backends, and sets a go/no-go gate: if the measured latency does not beat the existing backends by a clear
 margin, the backend is not worth carrying.
 
+A second implementation, **module-native**, has been built and measured: one Valkey module, written in Rust,
+that links `extenddb_core` and holds all state, the catalog included. It runs on self-managed Valkey only.
+"Module-native option" describes it, compares it with core mode, and reports its numbers at equal durability.
+
 ## Motivation
 
 Every existing ExtendDB backend is a disk-oriented database reached through a driver and, for PostgreSQL and
@@ -655,6 +659,260 @@ Gates (proposed, ratified after Phase 0 from measured data):
 | G4 Recall | W14 `FLAT` recall@10 is 1.0; `HNSW` recall is reported with its parameters |
 | G5 No regression of others | Adding the crate does not change other backends' build or test results (RFC-0002 architectural discipline) |
 
+## Module-native option
+
+This section records a second way to build the backend, with measurements from an independent evaluation. It
+does not replace the design above. Which one to build is Unresolved question 11.
+
+Sources: the code and raw results are in
+[madolson/valkey-extenddb-module at `8bacd4c`](https://github.com/madolson/valkey-extenddb-module/tree/8bacd4cecd4691ae216cb821ebd9d17f1f2b7cd5).
+Paths below are in that repository, under `results/options/module-native/` unless they start with `docs/` or
+`results/`. The option's own report is `docs/options/module-native.md`.
+
+### What it is
+
+One Valkey module (`xvddb`, Rust on valkeymodule-rs) holds every piece of ExtendDB state: items, LSIs and GSIs,
+stream shards and records, the TTL index, backups and snapshots, and the IAM catalog. The module links
+`extenddb-core`, so a write evaluates its condition and update expression and applies the result, with its
+index, stream, TTL and counter effects, in one module command. Every `DataEngine` call is one command.
+
+The catalog needs no DynamoDB semantics, only "check these, then write these, atomically". One generic command,
+`DDB.CX`, runs a list of read-only preconditions, each compared with an expected reply, and only if all pass, a
+list of writes. Every `CatalogStore` trait is built on it. Cascading deletes remove children in bounded batches,
+then delete the owner with a command that requires its child indexes to be empty.
+
+Long jobs run as bounded steps of one command each: GSI backfill 256 items, `DeleteTable` 512, snapshot reads
+256 partitions or 4 MiB, restore loads 250 items or 1 MiB, Query and Scan pages 10,000 items or 8 MiB.
+
+The backend crate is `crates/storage-valkey` (`extenddb-storage-valkey`), as in this RFC. Outside its own wire
+crate it depends on `extenddb-storage`, `extenddb-core`, `extenddb-auth` and `extenddb-cache`, and on no other
+backend (RFC-0002 "Architectural discipline"; `criterion1/cargo-tree.txt`).
+
+| Key pattern | Contents |
+|---|---|
+| `xv:p:{<table_id>:<hash>}:<pk>` | One partition, a module type: an ordered map from encoded sort key to stored item, plus one map per LSI |
+| `xv:p:{<table_id>.<index_id>:<hash>}:<ipk>` | One GSI partition, same type |
+| `xv:d:{<table_id>}` | Scan directory, a sorted set in hash order, so parallel scan segments are hash ranges |
+| `xv:e:{<table_id>}` | TTL expiry index, a sorted set kept by the write command |
+| `xv:s:{<shard_id>}` | Stream shard log |
+| `xv:c:{c}:...` | Catalog. Every catalog key shares the hash tag `{c}`, so a catalog write touches one slot |
+
+A stored item is a format byte and a binary encoding, zstd compressed above 256 B when that saves an eighth. The
+module stores and returns the compressed bytes and the client decompresses them, so a read costs Valkey no extra
+CPU.
+
+### Compared with core mode
+
+| | Core mode (this RFC) | Module-native |
+|---|---|---|
+| Code in the server | Generic Lua Functions with no DynamoDB semantics | A Rust module running `extenddb_core`, the evaluator every backend uses |
+| Conditional writes, `UpdateItem` | 2 round trips (1 for the key-existence pushdown): read, evaluate in Rust, versioned `FCALL`; striped lock and retry | 1 round trip, evaluated in the module; no version check or retry |
+| `TransactWriteItems` | 2 round trips | 1, with the idempotency token checked in the same command |
+| Item storage | Hash with a DynamoDB JSON blob | Partition module type; binary item, compressed above 256 B |
+| Catalog | Hashes and sets under `{p}:cat:` | `DDB.CX` conditional multi-key writes, with a durability barrier per write (`catalog_sync`) |
+| Snapshots | `Unsupported` in Phase 1; optional undo log in Phase 3 | Built: per-item copy-on-write snapshot sessions |
+| Vector search | Search mode (`FT.*`) | Exact scan in the module (ADR-0004); no valkey-search |
+| Managed services | Depends on each provider's command list (Unresolved question 9) | None: ElastiCache and MemoryDB cannot load custom modules |
+| Upgrade | `FUNCTION LOAD REPLACE` before serving | Module and binary from one commit; module N is to accept wire versions N-1 and N (analyzed, not tested) |
+| Failure | A slow Function stalls the server | Same; an abort in module code also kills the server (panics are caught and answered as errors) |
+
+### Measurements
+
+Round 3 of the evaluation ran serially on one host on 2026-11-26 (UTC). The server under test (ExtendDB plus its
+database) ran on CPUs 16-23 and the `xvbench` driver on CPUs 24-31, over loopback. PostgreSQL 16.10 and SQLite
+ran behind ExtendDB `5252eda`; module-native at `e128e79` (D0) and `dabe60e` (D1); Valkey `6c11c7f` (unstable)
+with AOF on. kv workloads use 100,000 items of 1 KB.
+
+The knee is the highest rate step that passed: p99 at most 100 ms, p50 at most 20 ms, error ratio at most 0.5%,
+and at least 95% of the offered rate delivered (scan/full: p99 2 s, p50 1 s). `>=` means no step failed, so the
+knee is a lower bound. p50 / p99 are at the "Rate" column, a fixed rate shared by every backend. `xvbench` adds up
+to about 1 ms of driver delay at p50 (`docs/recommendation.md:541`), so its p50s are not L2 latencies; the
+loadgen table below is.
+
+Durability, by this RFC's classes:
+
+- **D0:** Valkey `appendfsync everysec`, PostgreSQL `synchronous_commit=off`, SQLite WAL with
+  `synchronous=NORMAL` (hard-coded in ExtendDB).
+- **D1:** Valkey `appendfsync always`, PostgreSQL `synchronous_commit=on`. Both acknowledge after a local fsync,
+  with no replica. This RFC's D1 adds `WAIT 1` for Valkey; that variant ran separately (below). SQLite has no D1
+  run because its synchronous mode is fixed.
+
+The settings each run used are recorded in its `meta.json`.
+
+#### D0
+
+Knee in ops/s (scan/full: scans/s); p50 / p99 in ms at the fixed rate (`bench/d0-table.md`, from
+`bench/d0/{postgres,sqlite}/` and `bench/d0-native/module-native/`):
+
+| Workload | Rate | PostgreSQL | SQLite | module-native |
+|---|---|---|---|---|
+| cond/put-contention | 1500 | 3750; 1.78 / 2.95 | 4125; 1.51 / 8.16 | 48000; 1.25 / 2.5 |
+| gsi/query | 100 | 400; 16.58 / 18.16 | >= 800; 15.88 / 20.19 | >= 6400; 2.53 / 3.74 |
+| kv/getitem-1kb | 4000 | 16000; 1.39 / 2.33 | >= 32000; 1.24 / 2.62 | 56000; 1.28 / 2.76 |
+| kv/mixed-rw | 4000 | 6000; 1.61 / 42.91 | 11000; 1.57 / 3.32 | 48000; 1.29 / 2.48 |
+| kv/putitem-1kb | 1750 | 7000; 1.7 / 5.12 | 3937.5; 1.77 / 38.82 | 42000; 1.26 / 2.54 |
+| kv/updateitem-1kb | 1062.5 | 2921.88; 1.82 / 3.07 | 3187.5; 1.5 / 37.5 | 34000; 1.27 / 2.52 |
+| query/pk-range | 400 | 1100; 3.45 / 5.22 | 1600; 3.28 / 4.99 | 4800; 3.15 / 4.41 |
+| scan/full | 2.38 | 9.5; 304.64 / 319.49 | 8.31; 352.51 / 380.93 | 23.75; 216.83 / 227.33 |
+| txn/twi-hotset | 300 | 900; 4.24 / 6.83 | 675; 2.24 / 17.55 | >= 19200; 1.46 / 2.71 |
+
+module-native's knee is above PostgreSQL's on every workload. Against SQLite it cannot be ranked on getitem and
+gsi/query, where SQLite never failed. What bounded the knees (`bench/d0-bounds.txt`, the lowest failing step):
+module-native's putitem, getitem, mixed-rw and put-contention failed with the driver at 6.4 to 7.3 of its 8 cores
+and 69.8 to 89.6 ms of send lag, so those four are lower bounds on the backend. Its updateitem failed with the
+server at 7.2 cores, pk-range at 6.7 and scan/full at 7.0. PostgreSQL failed with its driver under 5 cores on
+every workload.
+
+#### D1
+
+Same columns (`bench/d1-table.md`, from `bench/d1/postgres/` and `bench/d1-native/module-native/`):
+
+| Workload | Rate | PostgreSQL | module-native |
+|---|---|---|---|
+| cond/put-contention | 1500 | 6000; 1.95 / 4.39 | 36000; 2.63 / 7.96 |
+| gsi/query | 100 | 400; 17.68 / 20.27 | 325; 5.02 / 7.24 |
+| kv/getitem-1kb | 4000 | 16000; 1.41 / 3.84 | 56000; 1.28 / 2.78 |
+| kv/mixed-rw | 4000 | 3000; 1.52 / 115.58 | 40000; 5.7 / 9.14 |
+| kv/putitem-1kb | 1750 | 7000; 2.73 / 6.58 | 13125; 6.05 / 9.07 |
+| kv/updateitem-1kb | 1062.5 | 4250; 2.71 / 4.76 | 10625; 5.95 / 9.61 |
+| query/pk-range | 400 | 1600; 3.43 / 5.27 | 4800; 3.15 / 4.43 |
+| scan/full | 2.38 | 9.5; 310.53 / 320 | 23.75; 220.03 / 232.58 |
+| txn/twi-hotset | 300 | 900; 5.52 / 885.25 | 4800; 4.59 / 7.27 |
+
+module-native's knee is higher on 8 of 9 workloads. The loss is gsi/query, 325 against 400: it fails at 350/s on
+p50 (35.7 ms) with the server at 0.3 cores (`bench/d1-bounds.txt:3`), so the limit is fsync latency in the
+update-then-query chain, not CPU. Its write p50 at the fixed rate is above PostgreSQL's (putitem 6.05 against
+2.73 ms).
+
+**D1 with a replica** (`appendfsync always`, `WAIT 1` on item writes, `catalog_sync = "replica"`). PutItem
+through the loadgen, not the matrix (`bench/d1-replica-spot/summary.txt`). With the default 4 connections every
+request failed: `WAIT` holds its connection until a replica acknowledges, and the backend multiplexes requests
+over those connections. The replica run below used 64 connections; the no-replica run is the same loadgen
+without a replica:
+
+| Offered PutItem/s | No replica, p50 / p99 ms | Replica, p50 / p99 ms |
+|---|---|---|
+| 1000 | 4.92 / 7.06 | 18.05 / 21.63 |
+| 3500 | 6.46 / 9.33 | 18.89 / 25.50 |
+| 7000 | 6.65 / 10.88 | delivered 6074/s |
+| 10500 | 6.68 / 11.26 | delivered 6067/s |
+
+#### L2 latency
+
+PutItem of 1 KB at 3,500/s for 30 s, open loop, through the ExtendDB load generator over loopback HTTPS with 32
+HTTP/2 connections (`bench/spot/<class>/<backend>/loadgen/summary.md`, "Latency" table):
+
+| Class | Backend | p50 µs | p99 µs |
+|---|---|---|---|
+| D0 | module-native | 373 | 1627 |
+| D0 | PostgreSQL | 624 | 801 |
+| D0 | SQLite | 498 | 31487 |
+| D1 | module-native | 6095 | 9983 |
+| D1 | PostgreSQL | 2131 | 12391 |
+
+#### Conformance, memory, crashes and stalls
+
+Conformance at the same ExtendDB pin (`conformance-final/summary.md`, `baseline-5252eda/*/summary.md`):
+
+| Suite | PostgreSQL | SQLite | module-native |
+|---|---|---|---|
+| paritysuite (pass / fail / skip) | 1621 / 234 / 65 | 1672 / 241 / 7 | 1672 / 241 / 7 |
+| pytest (pass / fail / skip / error) | 6204 / 0 / 126 / 0 | 6257 / 0 / 36 / 0 | 6233 / 1 / 40 / 0 |
+| comprehensive (pass / fail / skip) | 668 / 0 / 0 | 668 / 0 / 0 | 668 / 0 / 0 |
+| rust-integration (pass / fail / skip) | 570 / 0 / 0 | 570 / 0 / 0 | 570 / 0 / 0 |
+
+The pytest failure opens the catalog through the SQLite path setting, a harness limit
+(`docs/options/module-native.md:136`).
+
+- **Memory per 1 KB item** at 100,000 items, each run's `summary.md:9`: PostgreSQL 1215 B (database size on
+  disk), SQLite 1425 B (file plus WAL), module-native 1201 B (Valkey `used_memory`). The bench payload is random
+  alphanumeric, so compression saves only entropy coding; JSON-like items compress more.
+- **kill -9 of Valkey during writes** (process crash, page cache survives; `durability/kill9.txt`): 0
+  acknowledged increments lost of 6667 under `everysec` and of 6493 under `always`. A host crash was not tested.
+- **Long jobs on 1,000,000 items** (`stall-1m/stall.txt`), with GetItem at 1,000/s on another table: GSI
+  backfill took 208.2 s with a longest command of 7 ms; backup took 6.3 s with no latency event; `DeleteTable`
+  took 103.0 s with a longest command of 4 ms. GetItem p99 per 10 s step peaked at 6.83, 1.13 and 15.53 ms in
+  those phases. The host was not idle during this run (`docs/options/module-native.md:294`).
+
+#### Durability findings
+
+- **`WAITAOF` under `everysec` is not a barrier** on Valkey `6c11c7f`. 300 catalog writes, each followed by
+  `WAITAOF 1 0`, were all acknowledged with 34 fdatasync calls (`durability/catalog-barrier.txt:2`); with a
+  one-line patch every acknowledgement waited for an fsync, at a p50 of 1002500.8 µs (line 4). A later round
+  found that patch incomplete and staged fixes as madolson/valkey#240 and #241
+  (`docs/options/module-native.md:221-222`). This matters to any profile that uses `WAITAOF` as a barrier under
+  `everysec`.
+- **Async replication can resurrect a revoked credential.** After a failover to a lagging replica, a revoked
+  access key came back as `Active` (`durability/failover-everysec.txt:7`). With `catalog_sync = "replica"` the
+  revoke is acknowledged only after `WAIT 1` and a local `WAITAOF 1 0`, and otherwise fails with 503 (line 8). On
+  the patched Valkey that barrier costs a catalog write a p50 of 5595.2 µs under `always`, against 3605.8 µs
+  without it (`durability/failover-always.txt:9,13`), and 1003813.1 µs under `everysec`, where it waits for the
+  once-a-second fsync (`durability/failover-everysec.txt:13`). This is one answer to Unresolved question 8: a
+  barrier on catalog writes only.
+
+#### Against the Functions design
+
+Round 3 did not rerun a Functions backend. An earlier matrix of the same evaluation, on 2026-11-20 with a
+16-core driver on a quiet host, ran `hash-functions` (items as hashes and one Lua library over `FCALL`: the
+approach of this RFC, built before it, not its exact key layout) beside `rust-module` (the module data plane that
+module-native keeps, with a SQLite catalog). Knees in ops/s, from `results/matrix/2026-11-20-followup/SUMMARY.md`:
+
+| Workload | Durability | hash-functions | rust-module |
+|---|---|---|---|
+| kv/putitem-1kb | everysec | 35000 | 49000 |
+| kv/getitem-1kb | everysec | 60000 | 48000 |
+| kv/updateitem-1kb | everysec | 29750 | 34000 |
+| kv/mixed-rw | everysec | 44000 | 44000 |
+| cond/put-contention | everysec | 42000 | 48000 |
+| query/pk-range | everysec | 1600 | 3000 |
+| gsi/query | everysec | 6400 (< 12800) | 6400 (< 12800) |
+| txn/twi-hotset | everysec | 4800 | 9600 |
+| kv/putitem-1kb | always | 10500 | 14000 |
+| kv/updateitem-1kb | always | 8500 | 12750 |
+| txn/twi-hotset | always | 487.5 | 8400 |
+
+Point operations are close because ExtendDB's own CPU bounds them on both. The module pulls ahead where Valkey
+does the work: pk-range, and hot-key transactions under `always`. scan/full is left out because in that matrix it
+depended on what had run before on the instance (`docs/recommendation.md:139`). These knees are not comparable
+with the round 3 tables above, which used an 8-core driver.
+
+#### Against the gates
+
+- **G1** needs L1 latency from the server's own metrics, which these runs did not record.
+- **L2 p50 under 1 ms** holds at D0 for module-native PutItem (373 µs at 3,500/s), and for PostgreSQL and SQLite
+  at that rate too. At D1 no backend meets it. PutItem is the only operation measured this way.
+- **G2** (3x the best p99 at equal durability) is not met. At the D0 fixed rate module-native's getitem p99 is
+  above PostgreSQL's (2.76 against 2.33 ms), and at L2 its PutItem p99 is above PostgreSQL's (1627 against
+  801 µs). MongoDB was not measured.
+
+What the data does show is throughput: knees above PostgreSQL's on every D0 workload and on 8 of 9 at D1.
+
+### Tradeoffs
+
+For module-native:
+
+- One round trip for every operation, conditions and transactions included. No optimistic retry loop and no
+  in-process striped lock.
+- DynamoDB semantics have one implementation, `extenddb_core`, running in the server instead of a second, generic
+  Lua code base.
+- The catalog, snapshots, backups and vector search are built in the same backend, with paritysuite results
+  equal to SQLite's.
+- Long jobs are bounded steps: the longest command seen on 1M items was 7 ms.
+
+Against it:
+
+- **Self-managed only.** ElastiCache and MemoryDB cannot load custom modules, which removes the managed-service
+  path in Motivation.
+- **A module fault is a server fault.** Panics are caught; aborts are not.
+- **Upgrades couple the module and the binary.** A wire-version range allows a rolling upgrade on paper; it was
+  not tested.
+- **D1 write latency.** p50 at D1 is above PostgreSQL's (PutItem at L2: 6095 against 2131 µs), and gsi/query's
+  knee is lower.
+- **Synchronous replication by `WAIT` needs its own connection budget.** PutItem p50 at 1,000/s goes from 4.92
+  to 18.05 ms.
+- **Single primary only** in this round, as in this RFC's v1.
+- **D0 point-operation knees are driver bound**, so this round does not show the backend's ceiling.
+
 ## Testing
 
 - **Unit tests** in the crate: key and sort-key encodings (round trip, order against a reference comparator,
@@ -754,6 +1012,9 @@ profiles and startup refusals; Search mode scope.
 - **Streams on sorted sets** with a time-index zset for retention. Works, but Valkey Streams already provide
   ordered ids and `MINID` trimming.
 - **Search-backed secondary indexes as the default.** Rejected pending E1, for the precision and latency reasons given above.
+- **A Valkey module instead of Functions (module-native).** Built and measured; see "Module-native option". It
+  removes the optimistic read round trip and evaluates in the server with `extenddb_core`, at the cost of the
+  managed-service path.
 
 ## Unresolved questions
 
@@ -776,6 +1037,8 @@ profiles and startup refusals; Search mode scope.
    library load and run unchanged, and which profile does each support?
 10. **Gate values.** Is a 3x p99 improvement over the best existing backend the right G2 margin, and what
     happens if the result is only sub-millisecond at D0?
+11. **Functions or module-native.** Is the managed-service reach of core mode worth more than module-native's
+    one-round-trip writes, built snapshots and measured throughput? If both are carried, which comes first?
 
 The specific feedback requested from reviewers: the Functions-with-optimistic-reads design (one versus two round trips),
 the durability profiles and startup refusals, the scope of Search mode (vector-only versus search-backed
