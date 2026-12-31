@@ -120,7 +120,7 @@ index, stream, TTL and counter effects, in one module command. Every `DataEngine
   (`docs/options/module-native.md:433`), which removes the managed path in Motivation. The Functions approach runs
   on node-based ElastiCache; serverless lacks `fcall`, `function load` and `wait` (`docs/recommendation.md:92`).
 - **GetItem is not faster than the Functions approach.** Its knee in the 2026-11-20 run was 48000 against 60000.
-  Both stop on ExtendDB CPU, a fresh-instance recheck reached 56000, and the cause of the gap was not measured.
+  Both stop on server CPU, a fresh-instance recheck reached 56000, and the cause of the gap was not measured.
 - **D1 is weaker.** gsi/query's knee is below PostgreSQL's (325 against 400), and its PutItem p50 at L2 is
   higher (6095 against 2131 µs).
 - **G2 is not met** (Appendix A, "Against the gates").
@@ -176,31 +176,37 @@ The backend needs async, pipelined Valkey access with `FCALL` support, TLS and a
 password).
 
 Prefer `valkey-glide` once its Rust client reaches general availability (GA). It is the Valkey project's own
-client, with built-in reconnect and AZ-aware routing. Until GA, use the `redis` crate with our own failover
-policy.
+client, with built-in reconnect
+([`rust/src/config/common.rs:421`](https://github.com/valkey-io/valkey-glide/blob/006ea58fe62dcd993d5bc49e77362585c923a71d/rust/src/config/common.rs#L421))
+and AZ-aware routing
+([`rust/src/config/common.rs:119`](https://github.com/valkey-io/valkey-glide/blob/006ea58fe62dcd993d5bc49e77362585c923a71d/rust/src/config/common.rs#L119)).
+Until GA, use the `redis` crate with our own failover policy.
 
 | Property | `valkey-glide` | `redis` crate |
 |---|---|---|
 | Role | Preferred after GA | Interim |
-| Latest version | [0.10.0](https://crates.io/crates/valkey-glide) | [1.8.6](https://crates.io/crates/redis) |
+| Latest stable version | [0.10.0](https://crates.io/crates/valkey-glide) | [1.8.6](https://crates.io/crates/redis) |
 | Rust release stage | Preview | Mature |
-| Valkey-specific | Yes | No |
+| Maintainer | [Valkey project](https://github.com/valkey-io/valkey-glide) | [redis-rs project](https://github.com/redis-rs/redis-rs) |
 | Crate license | Apache-2.0 | BSD-3-Clause |
 
 The Rust preview has shipped ([#6519](https://github.com/valkey-io/valkey-glide/issues/6519), closed). GA is
 tracked in [#6915](https://github.com/valkey-io/valkey-glide/issues/6915), open with no milestone on 2026-12-31.
-It lists gaps found porting redis-rs code, such as sealed dispatch traits and no `transaction()` helper. GLIDE's
-engine, `glide-core-engine`, is a vendored copy of redis-rs under BSD-3-Clause
-([`glide-core/redis-rs/redis/Cargo.toml`](https://github.com/valkey-io/valkey-glide/blob/006ea58fe62dcd993d5bc49e77362585c923a71d/glide-core/redis-rs/redis/Cargo.toml)).
+It lists gaps found porting redis-rs code, such as sealed dispatch traits and no `transaction()` helper.
+`valkey-glide`'s engine, `glide-core-engine`, is a fork of redis-rs under BSD-3-Clause
+([`rust/Cargo.toml:36`](https://github.com/valkey-io/valkey-glide/blob/006ea58fe62dcd993d5bc49e77362585c923a71d/rust/Cargo.toml#L36),
+[`glide-core/redis-rs/redis/Cargo.toml`](https://github.com/valkey-io/valkey-glide/blob/006ea58fe62dcd993d5bc49e77362585c923a71d/glide-core/redis-rs/redis/Cargo.toml)).
 The Rust crate does not turn on glide-core's optional protobuf feature
 ([`rust/Cargo.toml`](https://github.com/valkey-io/valkey-glide/blob/006ea58fe62dcd993d5bc49e77362585c923a71d/rust/Cargo.toml),
 [`glide-core/Cargo.toml`](https://github.com/valkey-io/valkey-glide/blob/006ea58fe62dcd993d5bc49e77362585c923a71d/glide-core/Cargo.toml)).
 Both crates send any command, `FCALL` included, through `cmd()`
-([#7292](https://github.com/valkey-io/valkey-glide/issues/7292)). Switch when #6915 closes and E2 shows no
-regression against the `redis` crate.
+([`rust/src/cmd.rs:22`](https://github.com/valkey-io/valkey-glide/blob/006ea58fe62dcd993d5bc49e77362585c923a71d/rust/src/cmd.rs#L22),
+[`crates/storage-valkey/src/client.rs:12-13`](https://github.com/madolson/valkey-extenddb-module/blob/8bacd4cecd4691ae216cb821ebd9d17f1f2b7cd5/crates/storage-valkey/src/client.rs#L12-L13)).
+Switch when #6915 closes, E2 shows no regression against the `redis` crate, and the license check passes.
 
-The evaluation behind Appendix A uses the `redis` crate 1.8. It rejected `valkey-glide` because its Rust core
-was not on crates.io
+The evaluation behind Appendix A uses the `redis` crate 1.8
+([`crates/storage-valkey/src/client.rs:6`](https://github.com/madolson/valkey-extenddb-module/blob/8bacd4cecd4691ae216cb821ebd9d17f1f2b7cd5/crates/storage-valkey/src/client.rs#L6)).
+It rejected `valkey-glide` because its Rust core was not on crates.io
 ([`crates/storage-valkey/src/client.rs:17`](https://github.com/madolson/valkey-extenddb-module/blob/8bacd4cecd4691ae216cb821ebd9d17f1f2b7cd5/crates/storage-valkey/src/client.rs#L17)).
 `valkey-glide` has been on crates.io since 2026-10-06.
 
@@ -644,7 +650,7 @@ recorded in the report.
 - **Server-thread interference.** p99 of W1 while a 100-operation `TransactWriteItems` loop and a 1 MB scan
   loop run on the same instance.
 - **Experiment E2.** Pool shape: one multiplexed connection versus N, versus dedicated connections per in-flight
-  request. Once GLIDE's Rust client reaches GA, compare `valkey-glide` with the `redis` crate before switching
+  request. Once `valkey-glide` reaches GA, compare `valkey-glide` with the `redis` crate before switching
   ("Client library").
 - **Experiment E3.** Item blob format: DynamoDB JSON versus a compact binary form, effect on L0 latency and bytes.
 
@@ -1047,11 +1053,13 @@ tie. scan/full is left out because in that run it depended on what had run befor
 8-core driver.
 
 Functions leads only on getitem (60000 against 48000). Both stop on server CPU, nearly all of it ExtendDB's: at
-the lowest failing step Functions used 7.35 ExtendDB and 0.18 Valkey cores, the module 7.14 and 0.18, and both
-cost 0.18 CPU seconds per 1,000 ops. The module's first run failed at 52000 with transport errors.
+the lowest failing step Functions used 7.35 ExtendDB and 0.18 Valkey cores, the module 7.14 and 0.18. Both cost
+0.18 CPU seconds per 1,000 ops at the 50% step, not the failing one. The module's first run failed at 52000 with
+transport and overload errors.
 
 A fresh-instance recheck of the module passed 56000, one step below 60000. Knees vary by about one step between
-runs (7 to 15%). The cause of the gap was not measured.
+runs (7 to 15%), and the module's own getitem moved two steps, from 48000 to 56000. The cause of the gap was not
+measured.
 
 ### Against the gates
 
