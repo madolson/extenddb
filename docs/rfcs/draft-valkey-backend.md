@@ -837,7 +837,7 @@ CPU.
 | Item encoding | DynamoDB JSON blob | Binary, compressed above 256 B |
 | Catalog | Hashes and sets under `{p}:cat:` | `DDB.CX` conditional multi-key writes, with a durability barrier per write (`catalog_sync`) |
 | Snapshots | `Unsupported` until an optional undo log in Phase 3 | Built as per-item copy-on-write snapshot sessions |
-| Vector search | None | Exact scan in the module, serving `SearchVectors` |
+| Vector search | None | Exact scan in the module (ADR-0004), serving `SearchVectors` |
 | Managed services | Depends on each provider's command list (Unresolved question 7) | None, since ElastiCache and MemoryDB cannot load custom modules |
 | Upgrade | `FUNCTION LOAD REPLACE` before serving | Module and binary from one commit |
 | Mixed versions | Not stated | Module N is to accept wire versions N-1 and N (analyzed, not tested) |
@@ -857,24 +857,21 @@ The knee is the highest rate step that passed: p99 at most 100 ms, p50 at most 2
 and at least 95% of the offered rate delivered (scan/full: p99 2 s, p50 1 s). `>=` means no step failed, so the
 knee is a lower bound. p50 and p99 are at the "Rate" column, a fixed rate shared by every backend. The driver
 adds up to about 1 ms of delay at p50 (`docs/recommendation.md:541`), so its p50s are not L2 latencies. The
-"L2 latency" table is.
-
-The durability classes match Benchmarking ("Comparison matrix and fairness").
+"L2 latency" table is. For scan/full, one op is one full scan.
 
 - **D0:** Valkey `appendfsync everysec`, PostgreSQL `synchronous_commit=off`, SQLite WAL with
-  `synchronous=NORMAL` (hard-coded in ExtendDB).
-- **D1:** Valkey `appendfsync always`, PostgreSQL `synchronous_commit=on`. Both acknowledge after a local fsync,
-  with no replica. This RFC's D1 adds `WAIT 1` for Valkey. That variant ran separately ("D1 with a replica").
+  `synchronous=NORMAL` (hard-coded in ExtendDB), as in Benchmarking ("Comparison matrix and fairness").
+- **D1:** Valkey `appendfsync always`, PostgreSQL `synchronous_commit=on`, as in the same section. Both
+  acknowledge after a local fsync, with no replica. This RFC's D1 adds `WAIT 1` for Valkey. That variant ran separately ("D1 with a replica").
   SQLite has no D1 run because its synchronous mode is fixed.
 
 The settings each run used are recorded in its `meta.json`.
 
 ### D0
 
-Knee and Rate are in ops per second, and in scans per second for scan/full. p50 and p99 are at the fixed rate.
 Source: `bench/d0-table.md`, built from `bench/d0/{postgres,sqlite}/` and `bench/d0-native/module-native/`.
 
-| Workload | Rate | PostgreSQL knee | PostgreSQL p50 ms | PostgreSQL p99 ms | SQLite knee | SQLite p50 ms | SQLite p99 ms | module-native knee | module-native p50 ms | module-native p99 ms |
+| Workload | Rate ops/s | PostgreSQL knee ops/s | PostgreSQL p50 ms | PostgreSQL p99 ms | SQLite knee ops/s | SQLite p50 ms | SQLite p99 ms | module-native knee ops/s | module-native p50 ms | module-native p99 ms |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | cond/put-contention | 1500 | 3750 | 1.78 | 2.95 | 4125 | 1.51 | 8.16 | 48000 | 1.25 | 2.5 |
 | gsi/query | 100 | 400 | 16.58 | 18.16 | >= 800 | 15.88 | 20.19 | >= 6400 | 2.53 | 3.74 |
@@ -895,9 +892,9 @@ every workload.
 
 ### D1
 
-Units as in D0. Source: `bench/d1-table.md`, built from `bench/d1/postgres/` and `bench/d1-native/module-native/`.
+Source: `bench/d1-table.md`, built from `bench/d1/postgres/` and `bench/d1-native/module-native/`.
 
-| Workload | Rate | PostgreSQL knee | PostgreSQL p50 ms | PostgreSQL p99 ms | module-native knee | module-native p50 ms | module-native p99 ms |
+| Workload | Rate ops/s | PostgreSQL knee ops/s | PostgreSQL p50 ms | PostgreSQL p99 ms | module-native knee ops/s | module-native p50 ms | module-native p99 ms |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | cond/put-contention | 1500 | 6000 | 1.95 | 4.39 | 36000 | 2.63 | 7.96 |
 | gsi/query | 100 | 400 | 17.68 | 20.27 | 325 | 5.02 | 7.24 |
@@ -920,10 +917,10 @@ This run used `appendfsync always`, `WAIT 1` on item writes and `catalog_sync = 
 through the ExtendDB load generator, not the benchmark driver (`bench/d1-replica-spot/summary.txt`). With the
 default 4 connections every request failed. `WAIT` holds its connection until a replica acknowledges, and the
 backend multiplexes requests over those connections. The replica run used 64 connections. The no-replica run is
-the same load generator without a replica. Rates are PutItem per second. Where the replica run fell short of the
-offered rate, the table gives the rate it delivered instead of its latency.
+the same load generator without a replica. Where the replica run fell short of the offered rate, the table gives
+the rate it delivered instead of its latency.
 
-| Offered | No replica p50 ms | No replica p99 ms | Replica p50 ms | Replica p99 ms | Replica delivered |
+| Offered PutItem/s | No replica p50 ms | No replica p99 ms | Replica p50 ms | Replica p99 ms | Replica delivered PutItem/s |
 |---|---|---|---|---|---|
 | 1000 | 4.92 | 7.06 | 18.05 | 21.63 | |
 | 3500 | 6.46 | 9.33 | 18.89 | 25.50 | |
@@ -997,11 +994,10 @@ The pytest failure opens the catalog through the SQLite path setting, a harness 
 The equal-durability benchmarks did not include a Functions backend. A benchmark run of the same evaluation on
 2026-11-20, with a 16-core driver on a quiet host, ran the Functions approach (items as hashes and one Lua
 library over `FCALL`, built before this RFC, not its exact key layout) beside the module's data plane (the same
-data plane module-native keeps, with a SQLite catalog). Knees are in ops per second. The upper bound is the
-first rate that failed, shown where both knees are equal. Source:
-`results/matrix/2026-11-20-followup/SUMMARY.md`.
+data plane module-native keeps, with a SQLite catalog). The upper bound is the first rate that failed, shown
+where both knees are equal. Source: `results/matrix/2026-11-20-followup/SUMMARY.md`.
 
-| Workload | Durability | Functions knee | Functions upper bound | Module knee | Module upper bound |
+| Workload | Durability | Functions knee ops/s | Functions upper bound ops/s | Module knee ops/s | Module upper bound ops/s |
 |---|---|---|---|---|---|
 | kv/putitem-1kb | everysec | 35000 | | 49000 | |
 | kv/getitem-1kb | everysec | 60000 | | 48000 | |
