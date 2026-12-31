@@ -120,6 +120,7 @@ index, stream, TTL and counter effects, in one module command. Every `DataEngine
   (`docs/options/module-native.md:433`), which removes the managed path in Motivation. The Functions approach runs
   on node-based ElastiCache; serverless lacks `fcall`, `function load` and `wait` (`docs/recommendation.md:92`).
 - **GetItem is not faster than the Functions approach.** Its knee in the 2026-11-20 run was 48000 against 60000.
+  Both stop on ExtendDB CPU, a fresh-instance recheck reached 56000, and the cause of the gap was not measured.
 - **D1 is weaker.** gsi/query's knee is below PostgreSQL's (325 against 400), and its PutItem p50 at L2 is
   higher (6095 against 2131 µs).
 - **G2 is not met** (Appendix A, "Against the gates").
@@ -172,17 +173,42 @@ factory and catalog migrations, as for the other backends.
 ### Client library
 
 The backend needs async, pipelined Valkey access with `FCALL` support, TLS and authentication (ACL user and
-password). Two candidates:
+password).
 
-| Candidate | For | Against |
+Prefer `valkey-glide` once its Rust client reaches general availability (GA). It is the Valkey project's own
+client, with built-in reconnect and AZ-aware routing. Until GA, use the `redis` crate with our own failover
+policy.
+
+| Property | `valkey-glide` | `redis` crate |
 |---|---|---|
-| `redis` crate (redis-rs), multiplexed connections | Mature, tokio-native, small dependency set, generic `cmd()` for `FCALL`, `FUNCTION LOAD` | Not Valkey-specific; need our own reconnect and failover policy |
-| `valkey-glide` (Rust core) | Official Valkey client, built-in reconnect, AZ-aware routing, Apache-2.0 | Larger dependency tree (protobuf, native core), more license review |
+| Role | Preferred after GA | Interim |
+| Latest version | [0.10.0](https://crates.io/crates/valkey-glide) | [1.8.6](https://crates.io/crates/redis) |
+| Rust release stage | Preview | Mature |
+| Valkey-specific | Yes | No |
+| Crate license | Apache-2.0 | BSD-3-Clause |
 
-Default: `redis` crate with a small fixed pool (default 8) of multiplexed connections, round-robin. Pool size
-and multiplexed-versus-dedicated connections are benchmark parameters (Phase 0), because head-of-line effects
-on a single multiplexed connection can cost more tail latency than the extra connections cost in CPU.
-The licenses of the chosen crate and its transitive dependencies must pass `devtools/check-licenses`.
+The Rust preview has shipped ([#6519](https://github.com/valkey-io/valkey-glide/issues/6519), closed). GA is
+tracked in [#6915](https://github.com/valkey-io/valkey-glide/issues/6915), open with no milestone on 2026-12-31.
+It lists gaps found porting redis-rs code, such as sealed dispatch traits and no `transaction()` helper. GLIDE's
+engine, `glide-core-engine`, is a vendored copy of redis-rs under BSD-3-Clause
+([`glide-core/redis-rs/redis/Cargo.toml`](https://github.com/valkey-io/valkey-glide/blob/006ea58fe62dcd993d5bc49e77362585c923a71d/glide-core/redis-rs/redis/Cargo.toml)).
+The Rust crate does not turn on glide-core's optional protobuf feature
+([`rust/Cargo.toml`](https://github.com/valkey-io/valkey-glide/blob/006ea58fe62dcd993d5bc49e77362585c923a71d/rust/Cargo.toml),
+[`glide-core/Cargo.toml`](https://github.com/valkey-io/valkey-glide/blob/006ea58fe62dcd993d5bc49e77362585c923a71d/glide-core/Cargo.toml)).
+Both crates send any command, `FCALL` included, through `cmd()`
+([#7292](https://github.com/valkey-io/valkey-glide/issues/7292)). Switch when #6915 closes and E2 shows no
+regression against the `redis` crate.
+
+The evaluation behind Appendix A uses the `redis` crate 1.8. It rejected `valkey-glide` because its Rust core
+was not on crates.io
+([`crates/storage-valkey/src/client.rs:17`](https://github.com/madolson/valkey-extenddb-module/blob/8bacd4cecd4691ae216cb821ebd9d17f1f2b7cd5/crates/storage-valkey/src/client.rs#L17)).
+`valkey-glide` has been on crates.io since 2026-10-06.
+
+Until the switch, the backend uses the `redis` crate with a small fixed pool (default 8) of multiplexed
+connections, round-robin. Pool size and multiplexed-versus-dedicated connections are benchmark parameters (Phase
+0), because head-of-line effects on a single multiplexed connection can cost more tail latency than the extra
+connections cost in CPU. The licenses of the chosen crate and its transitive dependencies must pass
+`devtools/check-licenses`.
 
 ### Conceptual model
 
@@ -618,7 +644,8 @@ recorded in the report.
 - **Server-thread interference.** p99 of W1 while a 100-operation `TransactWriteItems` loop and a 1 MB scan
   loop run on the same instance.
 - **Experiment E2.** Pool shape: one multiplexed connection versus N, versus dedicated connections per in-flight
-  request; and `redis` crate versus `valkey-glide`.
+  request. Once GLIDE's Rust client reaches GA, compare `valkey-glide` with the `redis` crate before switching
+  ("Client library").
 - **Experiment E3.** Item blob format: DynamoDB JSON versus a compact binary form, effect on L0 latency and bytes.
 
 ### Reporting and gates
@@ -745,7 +772,9 @@ backups, which are the Functions design's. Module-native's own cons are in its "
 
 1. **Reference hardware and version matrix.** Which host defines "sub-millisecond"? Which Valkey
    versions are in the CI matrix?
-2. **Client library.** `redis` crate or `valkey-glide`, decided by E2 and license review.
+2. **Client library.** `valkey-glide` once its Rust client reaches GA, the `redis` crate until then. What counts
+   as ready? This RFC proposes [#6915](https://github.com/valkey-io/valkey-glide/issues/6915) closed, an E2 run
+   with no regression, and a license review.
 3. **Item blob format.** DynamoDB JSON or a compact binary encoding (E3), and the migration implications if
    it changes after release.
 4. **Server-thread interference.** What size caps on transactions, scan pages and batches keep other clients'
@@ -1012,10 +1041,17 @@ where both knees are equal. Source: `results/matrix/2026-11-20-followup/SUMMARY.
 | txn/twi-hotset | always | 487.5 | | 8400 | |
 
 The module leads on writes (putitem 49000 against 35000), pk-range (3000 against 1600) and hot-set
-transactions (9600 against 4800 under `everysec`, 8400 against 487.5 under `always`). Functions leads on getitem
-(60000 against 48000). mixed-rw and gsi/query tie. scan/full is left out because in that run it depended on what
-had run before on the instance (`docs/recommendation.md:139`). These knees are not comparable with the D0 and D1
-tables above, which used an 8-core driver.
+transactions (9600 against 4800 under `everysec`, 8400 against 487.5 under `always`). mixed-rw and gsi/query
+tie. scan/full is left out because in that run it depended on what had run before on the instance
+(`docs/recommendation.md:139`). These knees are not comparable with the D0 and D1 tables above, which used an
+8-core driver.
+
+Functions leads only on getitem (60000 against 48000). Both stop on server CPU, nearly all of it ExtendDB's: at
+the lowest failing step Functions used 7.35 ExtendDB and 0.18 Valkey cores, the module 7.14 and 0.18, and both
+cost 0.18 CPU seconds per 1,000 ops. The module's first run failed at 52000 with transport errors.
+
+A fresh-instance recheck of the module passed 56000, one step below 60000. Knees vary by about one step between
+runs (7 to 15%). The cause of the gap was not measured.
 
 ### Against the gates
 
