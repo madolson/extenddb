@@ -93,9 +93,10 @@ Build module-native. The reasons, each with its data:
 - **One round trip for every operation.** Every `DataEngine` call is one module command
   (`docs/options/module-native.md:94`). The Functions design needs 2 for conditional writes, `UpdateItem` and
   `TransactWriteItems` ("Operations and round trips"), plus a striped lock and retry for contention.
-- **Faster than the Functions approach where Valkey does the work.** In one matrix run, the module data plane's
-  knee was higher on 8 of 11 rows, equal on 2 and lower on 1 ("Against the Functions design" below). The largest
-  gaps are query/pk-range (3000 against 1600) and txn/twi-hotset under `always` (8400 against 487.5).
+- **Faster than the Functions approach on 8 of 11 rows.** In one matrix run, the module data plane's knee was
+  higher on 8 of 11 rows, equal on 2 and lower on 1 ("Against the Functions design" below). The largest gaps are
+  on hot-set transactions (8400 against 487.5 under `always`, 9600 against 4800 under `everysec`), then pk-range
+  (3000 against 1600).
 - **Faster than PostgreSQL at equal durability.** Its knee is above PostgreSQL's on every D0 workload and on 8
   of 9 at D1 ("D0", "D1" below).
 - **Better conformance.** paritysuite 1672 / 241 / 7, the same as SQLite and above PostgreSQL's 1621 passes at
